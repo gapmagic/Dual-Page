@@ -30,7 +30,7 @@ const SMOKE = `SELECT r.id FROM rooms r JOIN members m ON m.room_id = r.id AND m
 export async function stats(env) {
   const db = env.DB;
   const t = Math.floor(Date.now() / 1000);
-  const d7 = utcDay(t - 6 * DAY), d30 = utcDay(t - 29 * DAY);
+  const d7 = utcDay(t - 6 * DAY), d14 = utcDay(t - 13 * DAY), d30 = utcDay(t - 29 * DAY);
   const one = (sql, ...b) => db.prepare(sql).bind(...b).first();
   const realMembers = `SELECT id FROM members WHERE room_id NOT IN (${SMOKE})`;
   const [devices, rooms, members, active, highlights, perDay] = await Promise.all([
@@ -46,9 +46,10 @@ export async function stats(env) {
       FROM rooms WHERE id NOT IN (${SMOKE})`, t, t, t - 7 * DAY, t - 30 * DAY),
     one(`SELECT COUNT(*) total, SUM(role = 'guest') guests, SUM(created_at >= ?) new7, SUM(created_at >= ?) new30
       FROM members WHERE room_id NOT IN (${SMOKE})`, t - 7 * DAY, t - 30 * DAY),
-    one(`SELECT COUNT(DISTINCT CASE WHEN day >= ? THEN member_id END) a7, COUNT(DISTINCT member_id) a30,
-        SUM(seconds) secs30
-      FROM daily WHERE day >= ? AND member_id IN (${realMembers})`, d7, d30),
+    one(`SELECT COUNT(DISTINCT CASE WHEN day >= ? THEN member_id END) a7,
+        COUNT(DISTINCT CASE WHEN day >= ? AND day < ? THEN member_id END) prev7,
+        COUNT(DISTINCT member_id) a30, SUM(seconds) secs30
+      FROM daily WHERE day >= ? AND member_id IN (${realMembers})`, d7, d14, d7, d30),
     one(`SELECT (SELECT COUNT(*) FROM shares WHERE room_id NOT IN (${SMOKE})) shared,
         (SELECT COUNT(*) FROM highlights WHERE deleted = 0) synced`),
     db.prepare(`SELECT day, COUNT(DISTINCT member_id) n FROM daily
@@ -79,17 +80,17 @@ const ADMIN_PAGE = `<!DOCTYPE html>
 <style>
 :root{--ink:#1d1b18;--mute:#6b665e;--line:#d9d4ca;--bg:#f6f3ed;--card:#fff;--acc:#2f5d50}
 *{box-sizing:border-box}body{margin:0;font:16px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--ink);background:var(--bg)}
-main{max-width:720px;margin:0 auto;padding:20px 16px 60px}
+main{max-width:520px;margin:0 auto;padding:20px 16px 60px}
 h1{font-size:20px;letter-spacing:.08em;margin:0 0 4px}h2{font-size:15px;margin:0 0 10px;color:var(--mute);font-weight:600}
 .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin:0 0 14px}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
-.n{font-size:34px;font-weight:700;line-height:1.1;font-variant-numeric:tabular-nums}.l{font-size:14px;color:var(--mute)}
 .muted{color:var(--mute);font-size:14px}
 input{width:100%;font:inherit;padding:10px;border:1px solid var(--line);border-radius:8px}
 button{font:inherit;padding:10px 14px;border-radius:8px;border:1px solid var(--acc);background:var(--acc);color:#fff;cursor:pointer;margin-top:8px}
-.chart{display:flex;align-items:flex-end;gap:2px;height:120px;border-bottom:1px solid var(--line)}
-.chart i{flex:1;background:var(--acc);border-radius:2px 2px 0 0;min-height:1px}
+.hero{font-size:64px;font-weight:700;line-height:1;font-variant-numeric:tabular-nums}
+.delta{font-weight:600;font-size:14px;color:var(--acc)}.delta.down{color:#a3341f}.delta.same{color:var(--mute)}
+svg{display:block;width:100%;height:90px;margin-top:14px}
 .axis{display:flex;justify-content:space-between;font-size:12px;color:var(--mute);margin-top:4px}
+.row{display:flex;justify-content:space-between;gap:12px;padding:9px 0;border-top:1px solid var(--line);font-size:15px}.row b{font-variant-numeric:tabular-nums}
 .err{color:#a3341f}
 </style></head><body><main>
 <h1>DUAL PAGE · STATS</h1><p class="muted" id="sub">Owner only</p>
@@ -100,7 +101,8 @@ let key = "";
 try { key = new URLSearchParams(location.hash.slice(1)).get("k") || localStorage.getItem("dp_admin") || ""; } catch {}
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 const n = (x) => (x || 0).toLocaleString("en-US");
-const tile = (v, l) => '<div><div class="n">' + n(v) + '</div><div class="l">' + esc(l) + '</div></div>';
+const row = (l, v) => '<div class="row"><span>' + esc(l) + '</span><b>' + n(v) + '</b></div>';
+const md = (d) => new Date(d + "T00:00:00Z").toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
 function askKey(msg) {
   app.innerHTML = '<div class="card"><p>' + (msg ? '<span class="err">' + esc(msg) + '</span>' : 'Enter your admin key.') + '</p>'
     + '<input id="k" type="password" autocomplete="current-password"><button id="go">Open</button></div>';
@@ -117,22 +119,27 @@ async function load() {
 }
 function render(s) {
   const D = s.devices, R = s.rooms, M = s.members, A = s.active, H = s.highlights;
-  const max = Math.max(1, ...s.days.map((d) => d.readers));
   document.getElementById("sub").textContent = "Updated " + new Date(s.generated_at * 1000).toLocaleString() + " · test rooms from deploys are left out";
+  const diff = (A.a7 || 0) - (A.prev7 || 0);
+  const delta = diff > 0 ? '<div class="delta">▲ ' + n(diff) + ' more than last week</div>'
+    : diff < 0 ? '<div class="delta down">▼ ' + n(-diff) + ' fewer than last week</div>'
+    : '<div class="delta same">Same as last week</div>';
+  const W = 300, H0 = 90, max = Math.max(1, ...s.days.map((d) => d.readers)), last = s.days.length - 1;
+  const pts = s.days.map((d, i) => (i / last * W).toFixed(1) + "," + (H0 - 2 - d.readers / max * (H0 - 6)).toFixed(1));
+  const chart = '<svg viewBox="0 0 ' + W + ' ' + H0 + '" preserveAspectRatio="none" role="img" aria-label="Readers per day, last 30 days">'
+    + '<path d="M0,' + H0 + 'L' + pts.join("L") + 'L' + W + ',' + H0 + 'Z" fill="#a9c4b9" opacity=".5"/>'
+    + '<polyline points="' + pts.join(" ") + '" fill="none" stroke="#2f5d50" stroke-width="2.5" vector-effect="non-scaling-stroke"/>'
+    + s.days.map((d, i) => '<rect x="' + ((i - .5) / last * W) + '" y="0" width="' + (W / last) + '" height="' + H0 + '" fill="transparent"><title>' + md(d.day) + ': ' + d.readers + '</title></rect>').join("")
+    + '</svg>';
   app.innerHTML =
-    '<div class="card"><h2>Active readers</h2><div class="grid">' + tile(A.a7, "read in the last 7 days") + tile(A.a30, "read in the last 30 days")
-    + tile(Math.round((A.secs30 || 0) / 3600), "hours read, last 30 days") + '</div></div>'
-    + '<div class="card"><h2>Readers each day, last 30 days</h2><div class="chart">'
-    + s.days.map((d) => '<i title="' + d.day + ': ' + d.readers + '" style="height:' + (d.readers / max * 100) + '%"></i>').join("")
-    + '</div><div class="axis"><span>' + s.days[0].day.slice(5) + '</span><span>max ' + max + '</span><span>' + s.days[s.days.length - 1].day.slice(5) + '</span></div></div>'
-    + '<div class="card"><h2>Readers with the plugin</h2><div class="grid">' + tile(D.total, "devices installed") + tile(D.in_room, "in a room now")
-    + tile(D.sync_on, "turned on highlight sharing") + tile(D.new7, "new, last 7 days") + tile(D.new30, "new, last 30 days") + '</div></div>'
-    + '<div class="card"><h2>Rooms</h2><div class="grid">' + tile(R.total, "rooms created") + tile(R.started, "sprints started")
-    + tile(R.running, "sprints running now") + tile(R.finished, "sprints finished") + tile(R.new7, "new, last 7 days") + tile(R.new30, "new, last 30 days") + '</div></div>'
-    + '<div class="card"><h2>People in rooms</h2><div class="grid">' + tile(M.total, "joined a room (host or guest)") + tile(M.guests, "joined with an invite code")
-    + tile(M.new7, "joined, last 7 days") + tile(M.new30, "joined, last 30 days") + '</div>'
-    + '<p class="muted">One person in three rooms counts three times.</p></div>'
-    + '<div class="card"><h2>Highlights</h2><div class="grid">' + tile(H.shared, "quotes shared with a partner") + tile(H.synced, "highlights synced") + '</div></div>';
+    '<div class="card"><h2>Reading this week</h2><div class="hero">' + n(A.a7) + '</div>' + delta + chart
+    + '<div class="axis"><span>' + md(s.days[0].day) + '</span><span>readers per day, 30 days</span><span>' + md(s.days[last].day) + '</span></div></div>'
+    + '<div class="card"><h2>Everything else</h2>'
+    + row("Read in the last 30 days", A.a30) + row("Hours read, 30 days", Math.round((A.secs30 || 0) / 3600))
+    + row("Devices with the plugin", D.total) + row("New devices, last 7 days", D.new7) + row("Turned on highlight sharing", D.sync_on)
+    + row("Rooms created", R.total) + row("Sprints started", R.started) + row("Sprints running now", R.running)
+    + row("People joined", M.total) + row("Quotes shared", H.shared)
+    + '</div>';
 }
 load();
 </script></body></html>`;
